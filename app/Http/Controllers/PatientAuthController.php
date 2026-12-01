@@ -2,16 +2,20 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
 use App\Models\Patient;
 use App\Models\PatientOtp;
-use App\Models\User;
 use App\Models\Role;
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\Rule;
 
 class PatientAuthController extends Controller
 {
-     // Verify patient OTP
+    /**
+     * Verify patient OTP and set account password.
+     */
     public function verifyOtp(Request $request)
     {
         $request->validate([
@@ -20,102 +24,76 @@ class PatientAuthController extends Controller
             'password' => 'required|min:8|confirmed',
         ]);
 
-         // Find patient (get the most recent patient record for this email)
-    try {
         $patient = Patient::where('email', $request->email)->latest('id')->first();
 
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error finding patient.',
-            'error' => $e->getMessage()
-        ], 500);
-    }
+        if (!$patient) {
+            return response()->json([
+                'message' => 'Patient not found.',
+            ], 404);
+        }
 
-    if (!$patient) {
-        return response()->json([
-            'message' => 'Patient not found.'
-        ], 404);
-    }
-
-    // Find latest OTP
-    try {
         $patientOtp = PatientOtp::where('patient_id', $patient->id)->latest('id')->first();
 
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error finding OTP.',
-            'error' => $e->getMessage()
-        ], 500);
-    }   
-
-    if (!$patientOtp || $patientOtp->verified_at !== null) {
-        return response()->json([
-            'message' => 'Invalid or already used OTP.'
-        ], 400);
-    }
-
-    if (now()->greaterThan($patientOtp->expires_at)) {
-        return response()->json([
-            'message' => 'OTP has expired.'
-        ], 400);
-    }
-
-    // Verify OTP match
-    if (!Hash::check((string)$request->otp, $patientOtp->otp)) {
-        $patientOtp->increment('attempts');
-        return response()->json([
-            'message' => 'Invalid OTP.'
-        ], 400);
-    }
-
-    // Mark OTP as verified
-    $patientOtp->verified_at = now();
-    try {
-        $patientOtp->save();
-
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error updating OTP.',
-            'error' => $e->getMessage()
-        ], 500);
-    }
-
-    // Ensure patient role exists
-    $role = Role::firstOrCreate(['name' => 'patient']);
-
-    // Create or update User for patient
-    try {
-        $user = User::where('email', $patient->email)->first();
-        if (!$user) {
-            $user = new User();
-            $user->role_id = $role->id;
-            $user->name = $patient->name;
-            $user->email = $patient->email;
+        if (!$patientOtp || $patientOtp->verified_at !== null) {
+            return response()->json([
+                'message' => 'Invalid or already used OTP.',
+            ], 400);
         }
-        $user->password = Hash::make($request->password);
-        $user->email_verified_at = now();
-        $user->save();
 
-        // Activate patient and link to User account
-        $patient->user_id = $user->id;
-        $patient->email_verified_at = now();
-        $patient->phone_verified_at = now();
-        $patient->status = 'active';
-        $patient->save();
+        if (now()->greaterThan($patientOtp->expires_at)) {
+            return response()->json([
+                'message' => 'OTP has expired.',
+            ], 400);
+        }
 
-    } catch (\Exception $e) {
+        if (!Hash::check((string) $request->otp, $patientOtp->otp)) {
+            $patientOtp->increment('attempts');
+
+            return response()->json([
+                'message' => 'Invalid OTP.',
+            ], 400);
+        }
+
+        try {
+            DB::transaction(function () use ($request, $patient, $patientOtp) {
+                $patientOtp->verified_at = now();
+                $patientOtp->save();
+
+                $role = Role::firstOrCreate(['name' => 'patient']);
+
+                $user = User::where('email', $patient->email)->first();
+                if (!$user) {
+                    $user = new User();
+                    $user->role_id = $role->id;
+                    $user->name = $patient->name;
+                    $user->email = $patient->email;
+                }
+                $user->password = Hash::make($request->password);
+                $user->email_verified_at = now();
+                $user->save();
+
+                $patient->user_id = $user->id;
+                $patient->email_verified_at = now();
+                $patient->phone_verified_at = now();
+                $patient->status = 'active';
+                $patient->save();
+            });
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => 'Error setting up patient account.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+
         return response()->json([
-            'message' => 'Error setting up patient account.',
-            'error' => $e->getMessage()
-        ], 500);
+            'message' => 'Account setup and OTP verified successfully. You can now log in.',
+            'patient' => $patient->fresh('clinician.user'),
+        ], 200);
     }
 
-    return response()->json([
-        'message' => 'Account setup and OTP verified successfully. You can now log in.',
-        'patient' => $patient,
-    ], 200);
-}
-    // Patient login
+    /**
+     * Patient login.
+     */
     public function login(Request $request)
     {
         $request->validate([
@@ -123,60 +101,54 @@ class PatientAuthController extends Controller
             'password' => 'required|string',
         ]);
 
-        // Find user
-        try {
-            $user = User::where('email', $request->email)->first();
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => 'Error finding user.',
-                'error' => $e->getMessage()
-            ], 500);
-        }
+        $user = User::with('role')->where('email', $request->email)->first();
 
         if (!$user || !Hash::check($request->password, $user->password)) {
             return response()->json([
-                'message' => 'Invalid email or password.'
+                'message' => 'Invalid email or password.',
             ], 401);
         }
 
-        // Confirm user is a patient
         if (!$user->role || $user->role->name !== 'patient') {
             return response()->json([
-                'message' => 'This account is not registered as a patient.'
+                'message' => 'This account is not registered as a patient.',
             ], 403);
         }
 
-        // Find patient's profile
-        try {
-            $patient = Patient::where('user_id', $user->id)->first();
+        $patient = Patient::with('clinician.user')->where('user_id', $user->id)->first();
 
-        } catch (\Exception $e) {
+        if (!$patient) {
             return response()->json([
-                'message' => 'Error finding patient profile.',
-                'error' => $e->getMessage()
-            ], 500);
+                'message' => 'Patient profile not found.',
+            ], 404);
         }
 
-        if (!$patient || $patient->status !== 'active') {
+        if ($patient->status !== 'active') {
+            $message = $patient->status === 'inactive'
+                ? 'Your account has been deactivated. Please contact your clinician.'
+                : 'Please complete your account verification before logging in.';
+
             return response()->json([
-                'message' => 'Please complete your account verification before logging in.'
+                'message' => $message,
             ], 403);
         }
 
-        $token = $user->createToken('patient-auth-token')->plainTextToken;
+        $abilities = $user->abilities();
+        $token = $user->createToken('patient-auth-token', $abilities)->plainTextToken;
 
         return response()->json([
             'message' => 'Login Successful',
             'user' => $user,
             'patient' => $patient,
             'role' => $user->role,
-            'abilities' => $user->abilities(),
+            'abilities' => $abilities,
             'token' => $token,
         ], 200);
     }
 
-    // Resend patient OTP
+    /**
+     * Resend patient OTP.
+     */
     public function resendOtp(Request $request)
     {
         $request->validate([
@@ -190,26 +162,95 @@ class PatientAuthController extends Controller
 
             if (!$patient) {
                 return response()->json([
-                    'message' => 'Patient not found'
+                    'message' => 'Patient not found',
                 ], 404);
             }
 
             if ($patient->email_verified_at && $patient->phone_verified_at) {
                 return response()->json([
-                    'message' => 'Patient is already verified'
+                    'message' => 'Patient is already verified',
                 ], 400);
             }
 
             $patient->sendOtp();
 
             return response()->json([
-                'message' => 'Verification code successfully sent to your email.'
+                'message' => 'Verification code successfully sent to your email.',
             ], 200);
-
         } catch (\Exception $e) {
             return response()->json([
                 'message' => 'Unable to resend verification code',
-                'error' => $e->getMessage()
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Get the authenticated patient's profile.
+     */
+    public function profile(Request $request)
+    {
+        $user = $request->user();
+        if ($user->role?->name !== 'patient' || !$user->patient) {
+            return response()->json([
+                'message' => 'Patient profile not found.',
+            ], 403);
+        }
+
+        $patient = $user->patient()->with('clinician.user')->first();
+
+        return response()->json([
+            'patient' => $patient,
+            'clinician' => $patient->clinician,
+        ], 200);
+    }
+
+    /**
+     * Update the authenticated patient's own basic profile details (name, email, phone).
+     */
+    public function updateProfile(Request $request)
+    {
+        $user = $request->user();
+        $patient = $user->patient;
+
+        if ($user->role?->name !== 'patient' || !$patient) {
+            return response()->json([
+                'message' => 'Patient profile not found.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'email' => [
+                'required',
+                'email',
+                Rule::unique('patients', 'email')->ignore($patient->id),
+                Rule::unique('users', 'email')->ignore($user->id),
+            ],
+            'phone' => 'required|string|max:20',
+        ]);
+
+        try {
+            DB::transaction(function () use ($validated, $patient, $user) {
+                $patient->name = $validated['name'];
+                $patient->email = $validated['email'];
+                $patient->phone = $validated['phone'];
+                $patient->save();
+
+                $user->name = $validated['name'];
+                $user->email = $validated['email'];
+                $user->save();
+            });
+
+            return response()->json([
+                'message' => 'Profile updated successfully.',
+                'patient' => $patient->fresh('clinician.user'),
+                'user' => $user->fresh('role'),
+            ], 200);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => 'Failed to update profile.',
+                'error' => $e->getMessage(),
             ], 500);
         }
     }

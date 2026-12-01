@@ -8,18 +8,33 @@ use Illuminate\Http\Request;
 
 class MoodEntryController extends Controller
 {
-    // Store patient mood entry
+    /**
+     * Store patient mood entry.
+     */
     public function store(Request $request)
     {
+        $user = $request->user();
+        $patient = $user->patient;
+
+        if ($user->role?->name !== 'patient' || !$patient) {
+            return response()->json([
+                'message' => 'Only authenticated patients can log mood entries.',
+            ], 403);
+        }
+
+        if ($patient->status !== 'active') {
+            return response()->json([
+                'message' => 'Patient account is not active.',
+            ], 403);
+        }
+
         $request->validate([
-            'mood_rating' => 'required|string',
+            'mood_rating' => 'required|string|max:255',
             'reflection' => 'nullable|string',
         ]);
 
-        // Create mood entry
         $moodEntry = new MoodEntry();
-
-        $moodEntry->patient_id = $request->user()->patient->id;
+        $moodEntry->patient_id = $patient->id;
         $moodEntry->mood_rating = $request->mood_rating;
         $moodEntry->reflection = $request->reflection;
 
@@ -27,97 +42,69 @@ class MoodEntryController extends Controller
             $moodEntry->save();
         } catch (\Exception $e) {
             return response()->json([
-                'message' => 'Failed to save mood entry.'
+                'message' => 'Failed to save mood entry.',
             ], 500);
         }
 
         return response()->json([
-            'message' => 'Mood entry saved successfully.'
+            'message' => 'Mood entry saved successfully.',
+            'mood_entry' => $moodEntry,
         ], 201);
     }
 
-    // View patient's own mood entries
-public function patientEntries(Request $request)
-{
-    // Find patient profile
-    try {
-        $patient = $request->user()->patient;
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error finding patient profile.'
-        ], 500);
-    }
+    /**
+     * View patient's own mood entries.
+     */
+    public function patientEntries(Request $request)
+    {
+        $user = $request->user();
+        $patient = $user->patient;
 
-    if (!$patient) {
-        return response()->json([
-            'message' => 'Patient profile not found.'
-        ], 404);
-    }
+        if ($user->role?->name !== 'patient' || !$patient) {
+            return response()->json([
+                'message' => 'Patient profile not found.',
+            ], 404);
+        }
 
-    // Retrieve mood entries
-    try {
         $moodEntries = MoodEntry::where('patient_id', $patient->id)
             ->latest()
             ->get();
-    } catch (\Exception $e) {
+
         return response()->json([
-            'message' => 'Error retrieving mood entries.'
-        ], 500);
+            'mood_entries' => $moodEntries,
+        ], 200);
     }
 
-    return response()->json([
-        'mood_entries' => $moodEntries
-    ], 200);
-  }
+    /**
+     * View mood entries of an assigned patient.
+     */
+    public function clinicianPatientEntries(Request $request, $patientId)
+    {
+        $user = $request->user();
+        $clinician = $user->clinician;
 
-  // View mood entries of an assigned patient
-public function clinicianPatientEntries(Request $request, $patientId)
-{
-    // Find clinician profile
-    try {
-        $clinician = $request->user()->clinician;
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error finding clinician profile.'
-        ], 500);
-    }
+        if ($user->role?->name !== 'clinician' || !$clinician) {
+            return response()->json([
+                'message' => 'Clinician profile not found.',
+            ], 404);
+        }
 
-    if (!$clinician) {
-        return response()->json([
-            'message' => 'Clinician profile not found.'
-        ], 404);
-    }
-
-    // Find patient assigned to clinician
-    try {
         $patient = Patient::where('id', $patientId)
             ->where('clinician_id', $clinician->id)
             ->first();
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error finding patient.'
-        ], 500);
-    }
 
-    if (!$patient) {
-        return response()->json([
-            'message' => 'Patient not found.'
-        ], 404);
-    }
+        if (!$patient) {
+            return response()->json([
+                'message' => 'Patient not found.',
+            ], 404);
+        }
 
-    // Retrieve patient's mood entries
-    try {
         $moodEntries = MoodEntry::where('patient_id', $patient->id)
             ->latest()
             ->get();
-    } catch (\Exception $e) {
-        return response()->json([
-            'message' => 'Error retrieving mood entries.'
-        ], 500);
-    }
 
-    return response()->json([
-        'mood_entries' => $moodEntries
-    ], 200);
-  }
+        return response()->json([
+            'mood_entries' => $moodEntries,
+        ], 200);
+    }
 }

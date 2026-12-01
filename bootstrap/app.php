@@ -3,6 +3,8 @@
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Exceptions\InvalidSignatureException;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -15,5 +17,17 @@ return Application::configure(basePath: dirname(__DIR__))
         //
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        //
+        $exceptions->render(function (InvalidSignatureException $e, Request $request) {
+            if ($request->is('api/email/verify/*')) {
+                if ($request->expectsJson()) {
+                    return response()->json([
+                        'message' => 'Verification link is invalid or has expired.',
+                    ], 403);
+                }
+
+                $loginUrl = rtrim((string) config('app.frontend_url', 'http://localhost:5173'), '/').'/login?verified=expired';
+
+                return redirect()->away($loginUrl);
+            }
+        });
     })->create();
